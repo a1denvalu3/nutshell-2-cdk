@@ -145,17 +145,6 @@ class NutshellToCDKMigrator:
         
         return (base_path, index)
     
-    def calculate_max_order(self, amounts_json: str) -> int:
-        """
-        Calculate max_order based on amounts.
-        """
-        if not amounts_json or amounts_json in ['[]', 'null']:
-            return 0
-        
-        amounts = json.loads(amounts_json)
-
-        return len(amounts)
-    
     def warn_incompatible_keysets(self) -> int:
         """Warn about Nutshell keysets incompatible with CDK before migration.
         
@@ -224,9 +213,10 @@ class NutshellToCDKMigrator:
                 'valid_from': row['valid_from'],
                 'valid_to': row['valid_to'] if row['valid_to'] else None,
                 'derivation_path': base_path,
-                'max_order': self.calculate_max_order(row['amounts']),
+                'amounts': row['amounts'],  # Direct JSON string
                 'input_fee_ppk': row['input_fee_ppk'] or 0,
-                'derivation_path_index': path_index
+                'derivation_path_index': path_index,
+                'cdk_version': f"nutshell/{row['version']}"
             }
             
             # Insert into CDK database
@@ -234,13 +224,14 @@ class NutshellToCDKMigrator:
                 cdk_cursor.execute("""
                     INSERT OR IGNORE INTO keyset (
                         id, unit, active, valid_from, valid_to, derivation_path,
-                        max_order, input_fee_ppk, derivation_path_index
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        amounts, input_fee_ppk, derivation_path_index, cdk_version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     keyset_data['id'], keyset_data['unit'], keyset_data['active'],
                     keyset_data['valid_from'], keyset_data['valid_to'],
-                    keyset_data['derivation_path'], keyset_data['max_order'],
-                    keyset_data['input_fee_ppk'], keyset_data['derivation_path_index']
+                    keyset_data['derivation_path'], keyset_data['amounts'],
+                    keyset_data['input_fee_ppk'], keyset_data['derivation_path_index'],
+                    keyset_data['cdk_version']
                 ))
                 
                 if cdk_cursor.rowcount > 0:
@@ -523,99 +514,19 @@ class NutshellToCDKMigrator:
         logger.info(f"Migrated {migrated_count} mint quotes")
         return migrated_count
     
-    
+    def migrate_melt_quotes(self) -> int:
+        """Migrate melt quotes from Nutshell to CDK format."""
+        logger.info("Migrating melt quotes...")
 
-    def _select_melt_quotes_to_migrate(self) -> Tuple[List[sqlite3.Row], List[Dict[str, Any]]]:
-        """
-        Select melt quotes to migrate, deduplicating by checking_id (payment lookup id).
-        Rules per checking_id group:
-        - If any quote is PAID, pick the PAID one with the latest paid_time (fallback created_time).
-        - Otherwise (all unpaid/pending), pick the latest by created_time.
-        - Quotes with NULL/empty checking_id are treated as unique (no grouping).
-
-        Returns:
-            (selected_rows, duplicates_info)
-            - selected_rows: rows to migrate
-            - duplicates_info: list of dicts describing groups where duplicates were found
-        """
-        cur = self.nutshell_conn.cursor()
-        cur.execute(
+        nutshell_cursor = self.nutshell_conn.cursor()
+        nutshell_cursor.execute(
             """
             SELECT quote, unit, amount, request, fee_reserve, created_time, state,
                    proof, checking_id, paid_time, method
             FROM melt_quotes
             """
         )
-        rows = cur.fetchall()
-
-        def norm_state(s: Optional[str]) -> str:
-            return (s or "").strip().upper()
-
-        # Group by checking_id (with special handling for null/empty)
-        groups: Dict[Any, List[sqlite3.Row]] = {}
-        for r in rows:
-            chk = r["checking_id"]
-            if chk is None or str(chk).strip() == "":
-                key = ("__no_lookup__", r["quote"])  # unique per quote
-            else:
-                key = chk
-            groups.setdefault(key, []).append(r)
-
-        selected: List[sqlite3.Row] = []
-        duplicates_info: List[Dict[str, Any]] = []
-
-        for key, gr in groups.items():
-            # Unique group or no-lookup special key
-            if len(gr) == 1 or (isinstance(key, tuple) and key[0] == "__no_lookup__"):
-                selected.append(gr[0])
-                continue
-
-            paid_rows = [r for r in gr if norm_state(r["state"]) == "PAID"]
-
-            if paid_rows:
-                # Choose latest PAID by paid_time (fallback created_time)
-                def paid_sort_key(r: sqlite3.Row):
-                    pt = r["paid_time"] if r["paid_time"] is not None else r["created_time"]
-                    try:
-                        return int(pt)
-                    except Exception:
-                        return 0
-                chosen = sorted(paid_rows, key=paid_sort_key)[-1]
-            else:
-                # All unpaid/pending: choose latest by created_time
-                def created_sort_key(r: sqlite3.Row):
-                    try:
-                        return int(r["created_time"])
-                    except Exception:
-                        return 0
-                chosen = sorted(gr, key=created_sort_key)[-1]
-
-            selected.append(chosen)
-
-            checking_id = gr[0]["checking_id"]
-            skipped = [r["quote"] for r in gr if r["quote"] != chosen["quote"]]
-            duplicates_info.append({
-                "checking_id": checking_id,
-                "chosen_quote": chosen["quote"],
-                "skipped_quotes": skipped,
-                "group_size": len(gr),
-            })
-
-        return selected, duplicates_info
-
-    def migrate_melt_quotes(self) -> int:
-        """Migrate melt quotes from Nutshell to CDK format with deduplication by checking_id."""
-        logger.info("Migrating melt quotes...")
-
-        rows, duplicates_info = self._select_melt_quotes_to_migrate()
-
-        # Log warnings about duplicates that will be skipped
-        for info in duplicates_info:
-            print(
-                "WARNING: Multiple melt quotes share the same payment lookup id "
-                f"(checking_id={info['checking_id']}). Migrating quote {info['chosen_quote']} "
-                f"and skipping {info['skipped_quotes']}"
-            )
+        rows = nutshell_cursor.fetchall()
 
         migrated_count = 0
         cdk_cursor = self.cdk_conn.cursor()
@@ -979,16 +890,20 @@ class NutshellToCDKMigrator:
         for row in cdk_cursor.fetchall():
             cdk_melt_quotes.add(row['id'])
         
-        # Determine which Nutshell melt quotes should have been migrated (dedup by checking_id)
-        selected_rows, _dup_info = self._select_melt_quotes_to_migrate()
-        expected_melt_ids = {r['quote'] for r in selected_rows}
-        missing_melt_quotes = [qid for qid in expected_melt_ids if qid not in cdk_melt_quotes]
+        # Check all Nutshell melt quotes exist in CDK
+        nutshell_cursor.execute("SELECT quote FROM melt_quotes")
+        nutshell_melt_quotes = set()
+        missing_melt_quotes = []
+        for row in nutshell_cursor.fetchall():
+            nutshell_melt_quotes.add(row['quote'])
+            if row['quote'] not in cdk_melt_quotes:
+                missing_melt_quotes.append(row['quote'])
         
         melt_quotes_verified = len(missing_melt_quotes) == 0
-        verification_results.append(("Melt Quotes", len(expected_melt_ids), len(cdk_melt_quotes), melt_quotes_verified))
+        verification_results.append(("Melt Quotes", len(nutshell_melt_quotes), len(cdk_melt_quotes), melt_quotes_verified))
         if not melt_quotes_verified:
             all_verified = False
-            logger.error(f"Missing melt quotes in CDK: {len(missing_melt_quotes)} out of {len(expected_melt_ids)}")
+            logger.error(f"Missing melt quotes in CDK: {len(missing_melt_quotes)} out of {len(nutshell_melt_quotes)}")
         
         # Verification 7: Mint Quote Payments
         logger.info("Verifying mint quote payments migration...")
@@ -1067,28 +982,6 @@ class NutshellToCDKMigrator:
             logger.info("Migration verification completed successfully")
         
         return all_verified
-    '''
-    def print_verification_queries(self) -> None:
-        """Print verification queries that can be run manually."""
-        print("\nVerification queries you can run:")
-        print("=" * 50)
-        
-        queries = [
-            ("Check keyset distribution", "SELECT unit, COUNT(*) as count FROM keyset GROUP BY unit;"),
-            ("Check proof state distribution", "SELECT state, COUNT(*) as count FROM proof GROUP BY state;"),
-            ("Check orphaned proofs", "SELECT COUNT(*) as orphaned_proofs FROM proof WHERE keyset_id NOT IN (SELECT id FROM keyset);"),
-            ("Check orphaned signatures", "SELECT COUNT(*) as orphaned_signatures FROM blind_signature WHERE keyset_id NOT IN (SELECT id FROM keyset);"),
-            ("Show sample keysets", "SELECT id, unit, active, derivation_path, derivation_path_index, datetime(valid_from, 'unixepoch') as valid_from_date FROM keyset LIMIT 5;"),
-            ("Mint quote statistics", "SELECT payment_method, COUNT(*) as count, SUM(amount_paid) as total_paid, SUM(amount_issued) as total_issued FROM mint_quote GROUP BY payment_method;"),
-            ("Melt quote statistics", "SELECT state, COUNT(*) as count, SUM(amount) as total_amount, SUM(fee_reserve) as total_fees FROM melt_quote GROUP BY state;"),
-            ("Sample mint quotes", "SELECT id, unit, amount, amount_paid, amount_issued, payment_method, datetime(created_time, 'unixepoch') as created FROM mint_quote LIMIT 5;"),
-            ("Sample melt quotes", "SELECT id, unit, amount, fee_reserve, state, payment_method, datetime(created_time, 'unixepoch') as created FROM melt_quote LIMIT 5;"),
-        ]
-        
-        for description, query in queries:
-            print(f"\n# {description}:")
-            print(f"sqlite3 '{self.cdk_db_path}' \"{query}\"")
-    '''
     
     def run_migration(self) -> None:
         """Run the complete migration process."""
@@ -1183,7 +1076,6 @@ def main():
             "DLEQ proofs (dleq_e, dleq_s) are migrated if available in Nutshell promises",
             "Derivation paths are split: base path goes to 'derivation_path', counter goes to 'derivation_path_index'",
             "Please verify the migrated data before using it in production",
-            "If multiple Nutshell melt quotes share the same payment lookup id (checking_id), the migrator will: pick a PAID one if present (latest by paid_time), otherwise pick the latest by created_time; the rest will be skipped and listed as warnings.",
         ]
         
         for i, note in enumerate(notes, 1):
@@ -1204,13 +1096,11 @@ def main():
                 migrator.close_connections()
                 
                 if not verification_passed:
-                    print("\nWARNING: Migration verification failed! Please review the results above.")
-                    sys.exit(1)
-
+                    print("\nVerification FAILED! Checks logged above.")
+    
     except Exception as e:
-        logger.error(f"Migration script failed: {e}")
+        logger.error(f"Fatal error: {e}")
         sys.exit(1)
-
 
 if __name__ == "__main__":
     main()
