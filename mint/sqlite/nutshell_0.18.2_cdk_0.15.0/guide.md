@@ -2,7 +2,7 @@
 
 ### Before you start
 
-1. **Make sure you a have the latest CDK**: earlier versions might not support a direct seed configuration and base64 quote IDs.
+1. **Versions**: This migration is verified for **Nutshell 0.18.2** and **CDK 0.15.0**. Using other versions may work but is not guaranteed.
 2. **Nutshell keysets that were produced using a version of < 0.15 will be ignored**: "pre 0.15" keysets are fundamentally incompatible with the derivation process the CDK uses. Be sure you've already rotated out of any "pre 0.15" keysets and some time has passed, allowing users time to swap their ecash out of those keysets.
 
 ### Preparations

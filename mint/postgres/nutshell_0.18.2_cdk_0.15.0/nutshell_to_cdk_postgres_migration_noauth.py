@@ -1050,6 +1050,7 @@ def main():
         print("\nIMPORTANT NOTES:")
         print("=" * 50)
         notes = [
+            "This migration is verified for Nutshell 0.18.2 and CDK 0.15.0",
             "This migration only includes keysets with version >= 0.15 from Nutshell",
             "This migration does NOT include auth tables",
             "This is a PostgreSQL-to-PostgreSQL migration",
