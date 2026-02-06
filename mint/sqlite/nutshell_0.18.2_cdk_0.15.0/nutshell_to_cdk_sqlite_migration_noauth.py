@@ -14,6 +14,7 @@ import sys
 import os
 import re
 import json
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
@@ -36,6 +37,7 @@ class NutshellToCDKMigrator:
         self.cdk_db_path = Path(cdk_db_path)
         self.nutshell_conn: Optional[sqlite3.Connection] = None
         self.cdk_conn: Optional[sqlite3.Connection] = None
+        self.pending_melt_ops: Dict[str, str] = {}
         
     def validate_inputs(self) -> None:
         """Validate that input database files exist."""
@@ -323,7 +325,7 @@ class NutshellToCDKMigrator:
         
         nutshell_cursor = self.nutshell_conn.cursor()
         nutshell_cursor.execute("""
-            SELECT pp.y, pp.amount, pp.id as keyset_id, pp.secret, pp.c, pp.created
+            SELECT pp.y, pp.amount, pp.id as keyset_id, pp.secret, pp.c, pp.created, pp.melt_quote
             FROM proofs_pending pp
             JOIN keysets k ON k.id = pp.id
             WHERE k.version IS NOT NULL
@@ -354,6 +356,13 @@ class NutshellToCDKMigrator:
                 logger.warning(f"Skipping proof with invalid hex data: y={y_hex}, c={row['c']}")
                 continue
             
+            # Check if this proof is part of a pending melt operation
+            op_id = None
+            op_kind = None
+            if row['melt_quote'] and row['melt_quote'] in self.pending_melt_ops:
+                op_id = self.pending_melt_ops[row['melt_quote']]
+                op_kind = 'melt'
+
             proof_data = {
                 'y': y_blob,
                 'amount': row['amount'],
@@ -363,18 +372,21 @@ class NutshellToCDKMigrator:
                 'witness': None,  # Pending proofs typically don't have witness
                 'state': 'PENDING',
                 'quote_id': None,
-                'created_time': row['created']
+                'created_time': row['created'],
+                'operation_id': op_id,
+                'operation_kind': op_kind
             }
             
             try:
                 cdk_cursor.execute("""
                     INSERT OR IGNORE INTO proof (
-                        y, amount, keyset_id, secret, c, witness, state, quote_id, created_time
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        y, amount, keyset_id, secret, c, witness, state, quote_id, created_time, operation_id, operation_kind
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     proof_data['y'], proof_data['amount'], proof_data['keyset_id'],
                     proof_data['secret'], proof_data['c'], proof_data['witness'],
-                    proof_data['state'], proof_data['quote_id'], proof_data['created_time']
+                    proof_data['state'], proof_data['quote_id'], proof_data['created_time'],
+                    proof_data['operation_id'], proof_data['operation_kind']
                 ))
                 
                 if cdk_cursor.rowcount > 0:
@@ -535,6 +547,29 @@ class NutshellToCDKMigrator:
             created_time = int(row['created_time'])
             expiry_time = created_time + 157784760  # + 5 years from creation
 
+            quote_state = (row['state'] or '').upper()
+            
+            # If the quote is pending/unpaid, we need to create a saga state for it
+            # and track the operation ID to link the pending proofs later.
+            if quote_state in ['UNPAID', 'PENDING']:
+                op_id = str(uuid.uuid4())
+                self.pending_melt_ops[row['quote']] = op_id
+                
+                # Insert saga state
+                try:
+                    cdk_cursor.execute(
+                        """
+                        INSERT OR IGNORE INTO saga_state (
+                            operation_id, operation_kind, state, quote_id, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            op_id, 'melt', 'setup_complete', row['quote'], created_time, created_time
+                        )
+                    )
+                except sqlite3.Error as e:
+                     logger.error(f"Failed to insert saga state for melt quote {row['quote']}: {e}")
+
             quote_data = {
                 'id': row['quote'],
                 'unit': row['unit'] or 'sat',
@@ -542,7 +577,7 @@ class NutshellToCDKMigrator:
                 'request': row['request'],
                 'fee_reserve': row['fee_reserve'] or 0,
                 'expiry': expiry_time,
-                'state': (row['state'] or '').upper(),
+                'state': quote_state,
                 'payment_preimage': row['proof'],  # Nutshell 'proof' maps to CDK 'payment_preimage'
                 'request_lookup_id': row['checking_id'],
                 'created_time': created_time,
@@ -1003,10 +1038,11 @@ class NutshellToCDKMigrator:
             # Run migration steps
             keyset_count = self.migrate_keysets()
             spent_count = self.migrate_proofs_used()
+            # IMPORTANT: Migrate melt quotes BEFORE pending proofs to establish saga links
+            melt_quote_count = self.migrate_melt_quotes()
             pending_count = self.migrate_proofs_pending()
             promise_count = self.migrate_promises()
             mint_quote_count = self.migrate_mint_quotes()
-            melt_quote_count = self.migrate_melt_quotes()
             payment_count = self.create_mint_quote_payments()
             issuance_count = self.create_mint_quote_issued()
             
